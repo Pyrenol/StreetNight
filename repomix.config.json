@@ -1,0 +1,13 @@
+{
+  "ignore": {
+    "useGitignore": true,
+    "useDefaultPatterns": true,
+    "customPatterns": [
+      ".venv/**",
+      "**/__pycache__/**",
+      "**/*.pyc",
+      "backup/**",
+      "repomix-output.*"
+    ]
+  }
+}

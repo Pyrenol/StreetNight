@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "streetnight"
+dynamic = ["version"]
+description = "Procedural OpenStreetMap night-light texture generator (GUI + headless CLI)."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Pyrenol" }]
+keywords = ["openstreetmap", "osm", "textures", "procedural", "gis", "night-lights", "gamedev"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Scientific/Engineering :: GIS",
+]
+dependencies = [
+    "numpy",
+    "opencv-python",
+    "Pillow",
+    "geopandas",
+    "pandas",
+    "shapely",
+    "osmnx",
+    "pyogrio",
+]
+
+[project.optional-dependencies]
+gui = ["tkintermapview"]
+dev = ["pytest", "ruff"]
+
+[project.scripts]
+streetnight = "streetnight.main:main"
+streetnight-cli = "streetnight.cli:run_cli"
+
+[tool.setuptools.dynamic]
+version = { attr = "streetnight.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["streetnight*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

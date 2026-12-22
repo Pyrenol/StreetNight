@@ -1,0 +1,56 @@
+# Byte-compiled / Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Distribution / packaging / PyInstaller outputs
+build/
+dist/
+wheels/
+*.egg-info/
+*.egg
+*.manifest
+# Uncomment if you don't want to commit your PyInstaller spec file:
+# *.spec
+
+# Test, lint & coverage caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# StreetNight local outputs, temp downloads & map data
+out/
+output/
+exports/
+*.osm
+*.osm.pbf
+*.pbf
+*.part
+grid_manifest.json
+settings.json
+
+# Repo packing & backups (matches repomix.config.json)
+backup/
+repomix-output.*
+
+# IDE / OS metadata
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs & temp files
+*.log
+*.tmp

@@ -1,0 +1,12 @@
+# Core (GUI + CLI)
+numpy
+opencv-python
+Pillow
+geopandas
+pandas
+shapely
+osmnx
+pyogrio
+
+# Interactive map tab in GUI (optional for CLI-only usage)
+tkintermapview

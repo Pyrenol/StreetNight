@@ -1,0 +1,27 @@
+# Auto-detect text files and normalize line endings to LF in the repo
+* text=auto eol=lf
+
+# Explicitly enforce LF for source, config, and docs
+*.py     text eol=lf
+*.toml   text eol=lf
+*.json   text eol=lf
+*.md     text eol=lf
+*.txt    text eol=lf
+*.yml    text eol=lf
+*.yaml   text eol=lf
+*.sh     text eol=lf
+
+# Keep Windows batch/PowerShell scripts on CRLF
+*.bat    text eol=crlf
+*.cmd    text eol=crlf
+*.ps1    text eol=crlf
+
+# Binary files (never normalize line endings)
+*.png    binary
+*.jpg    binary
+*.jpeg   binary
+*.ico    binary
+*.webp   binary
+*.pbf    binary
+*.zip    binary
+*.exe    binary
