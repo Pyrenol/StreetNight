@@ -36,6 +36,7 @@ jobs:
             --add-data "assets;assets" `
             --hidden-import streetnight.cli `
             --hidden-import streetnight.ui.app `
+            --copy-metadata osmnx `
             --collect-all pyogrio `
             --collect-all pyproj `
             --collect-all shapely `
@@ -49,6 +50,7 @@ jobs:
           pyinstaller --noconfirm --clean --console --name streetnight-cli `
             --exclude-module tkinter `
             --exclude-module tkintermapview `
+            --copy-metadata osmnx `
             --collect-all pyogrio `
             --collect-all pyproj `
             --collect-all shapely `
