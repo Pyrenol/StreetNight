@@ -21,7 +21,7 @@ Generate seamless, straight-alpha RGBA city night-light textures and tile grids 
 </p>
 
 <!-- TODO: Replace with a hero screenshot of StreetNight or a rendered city texture -->
-<img src="docs/StreetNight_hero.png" alt="StreetNight Hero Screenshot Placeholder" width="900" />
+<img src="docs/StreetNight_Hero.png" alt="StreetNight Hero Screenshot Placeholder" width="900" />
 <br />
 <sub><b>Note</b>: Shared <b><i>as-is</i></b> for personal use. Issues and pull requests aren't actively monitored—if you need changes or fixes, feel free to fork the repo.</sub>
 </div>
