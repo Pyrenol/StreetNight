@@ -13,8 +13,10 @@ import osmnx as ox
 import pandas as pd
 from shapely.geometry import box
 
+from streetnight import __version__
 from streetnight.config import (
     ALLOWED_HIGHWAYS,
+    APP_NAME,
     OSM_TAGS,
     OVERPASS_MIRRORS,
     OVERPASS_TIMEOUT_S,
@@ -28,9 +30,11 @@ StatusFn = Callable[[float, str], None]
 
 
 def configure_osmnx() -> None:
-    """Apply default caching folder and timeout settings to OSMnx."""
+    """Apply default caching folder, timeout, and User-Agent settings to OSMnx."""
     ox.settings.use_cache = True
     ox.settings.cache_folder = get_cache_dir()
+    if hasattr(ox.settings, "http_user_agent"):
+        ox.settings.http_user_agent = f"{APP_NAME}/{__version__} (+https://github.com/Pyrenol/StreetNight)"
     if hasattr(ox.settings, "requests_timeout"):
         ox.settings.requests_timeout = OVERPASS_TIMEOUT_S
     else:

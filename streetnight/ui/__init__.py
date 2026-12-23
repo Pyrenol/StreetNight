@@ -1,3 +1,3 @@
-"""StreetNight — Procedural OSM Night Texture Generator."""
+"""UI subpackage for StreetNight."""
 
-__version__ = "1.0"
+from streetnight import __version__ as __version__

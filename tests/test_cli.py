@@ -24,6 +24,29 @@ def test_cli_sample_to_directory_with_prefix(tmp_path):
     assert (tmp_path / "ci_1_1.png").is_file()
 
 
+def test_cli_sample_center_indexing_and_rgb_black(tmp_path):
+    rc = run_cli(
+        [
+            "--sample",
+            "--indexing",
+            "center",
+            "--output-mode",
+            "rgb_black",
+            "--res",
+            "64",
+            "-o",
+            str(tmp_path),
+            "-q",
+        ]
+    )
+    assert rc == 0
+    out_file = tmp_path / "0_0.png"
+    assert out_file.is_file()
+    with Image.open(out_file) as img:
+        assert img.mode == "RGB"
+        assert img.size == (64, 64)
+
+
 def test_cli_sample_ignores_multitile_grid(tmp_path):
     out_file = tmp_path / "single.png"
     rc = run_cli(
@@ -48,6 +71,72 @@ def test_cli_save_and_override_preset(tmp_path):
     loaded = load_preset(str(updated_preset))
     assert loaded.seed == 99
     assert loaded.img_size == 256
+
+
+def test_cli_filter_and_style_flags_override_preset(tmp_path):
+    base_preset = tmp_path / "filters_base.json"
+    override_preset = tmp_path / "filters_override.json"
+
+    assert (
+        run_cli(
+            [
+                "--indexing",
+                "center",
+                "--output-mode",
+                "rgb_black",
+                "--cool-ratio",
+                "0.2",
+                "--no-highways",
+                "--no-arterials",
+                "--no-local-roads",
+                "--no-buildings",
+                "--building-density",
+                "0.35",
+                "--tight-bloom-weight",
+                "1.2",
+                "--wide-bloom-weight",
+                "0.15",
+                "--save-preset",
+                str(base_preset),
+                "-q",
+            ]
+        )
+        == 0
+    )
+    base = load_preset(str(base_preset))
+    assert base.tile_indexing == "center"
+    assert base.output_mode == "rgb_black"
+    assert base.cool_ratio == 0.2
+    assert base.include_highways is False
+    assert base.include_arterials is False
+    assert base.include_local_roads is False
+    assert base.include_buildings is False
+    assert base.building_density == 0.35
+    assert base.tight_bloom_weight == 1.2
+    assert base.wide_bloom_weight == 0.15
+
+    assert (
+        run_cli(
+            [
+                "--preset",
+                str(base_preset),
+                "--highways",
+                "--buildings",
+                "--cool-ratio",
+                "0.9",
+                "--save-preset",
+                str(override_preset),
+                "-q",
+            ]
+        )
+        == 0
+    )
+    updated = load_preset(str(override_preset))
+    assert updated.include_highways is True
+    assert updated.include_buildings is True
+    assert updated.include_arterials is False
+    assert updated.include_local_roads is False
+    assert updated.cool_ratio == 0.9
 
 
 def test_cli_validation_errors(tmp_path):

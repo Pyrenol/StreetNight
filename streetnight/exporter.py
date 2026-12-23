@@ -17,11 +17,22 @@ def format_tile_filename(row_1based: int, col_1based: int, prefix: str = "") -> 
     clean_prefix = "".join(ch for ch in prefix if ch not in _INVALID_FILENAME_CHARS)
     return f"{clean_prefix}{row_1based}_{col_1based}.png"
 
+def tile_label_coords(
+    row_0based: int, col_0based: int, cols: int, rows: int, indexing: str = "top_left"
+) -> tuple[int, int]:
+    """Return the filename coordinate pair for a tile based on indexing mode."""
+    if indexing == "center":
+        return col_0based - (cols // 2), row_0based - (rows // 2)
+    return row_0based + 1, col_0based + 1
 
-def save_rgba_png(filepath: str, rgba_arr: np.ndarray) -> None:
-    """Write an RGBA uint8 NumPy array to a PNG file safely (supports Unicode paths)."""
-    bgra = cv2.cvtColor(rgba_arr, cv2.COLOR_RGBA2BGRA)
-    ok, encoded = cv2.imencode(".png", bgra)
+def save_rgba_png(filepath: str, rgba_arr: np.ndarray, opaque_rgb: bool = False) -> None:
+    """Write a uint8 RGBA (or opaque 3-channel RGB) NumPy array to PNG safely (Unicode paths)."""
+    converted = (
+        cv2.cvtColor(rgba_arr, cv2.COLOR_RGBA2BGR)
+        if opaque_rgb
+        else cv2.cvtColor(rgba_arr, cv2.COLOR_RGBA2BGRA)
+    )
+    ok, encoded = cv2.imencode(".png", converted)
     if not ok:
         raise IOError(f"OpenCV failed to encode PNG: {filepath}")
     # Using tofile() avoids cv2.imwrite's silent failure on non-ASCII Windows paths
@@ -42,11 +53,16 @@ def build_tile_meta(
     rel_z = row_0based - half_row_off
     world_x = rel_x * params.tile_size_meters
     world_z = rel_z * params.tile_size_meters
+    first_idx, second_idx = tile_label_coords(
+        row_0based, col_0based, params.grid_cols, params.grid_rows, params.tile_indexing
+    )
 
     return {
-        "filename": format_tile_filename(row_1, col_1, params.file_prefix),
+        "filename": format_tile_filename(first_idx, second_idx, params.file_prefix),
         "row": row_1,
         "col": col_1,
+        "tile_x": col_0based - (params.grid_cols // 2),
+        "tile_z": row_0based - (params.grid_rows // 2),
         "grid_offset_x": rel_x,
         "grid_offset_z": rel_z,
         "world_center_meters_x": world_x,
@@ -60,6 +76,7 @@ def build_grid_manifest(params: StreetNightParams, tiles: list[dict]) -> dict:
     """Build the top-level grid_manifest.json dictionary."""
     return {
         "generator": APP_NAME,
+        "attribution": "Map data © OpenStreetMap contributors (ODbL) — https://www.openstreetmap.org/copyright",
         "origin_lat": float(params.lat),
         "origin_lon": float(params.lon),
         "grid_dim": f"{params.grid_cols}x{params.grid_rows}",
@@ -68,7 +85,12 @@ def build_grid_manifest(params: StreetNightParams, tiles: list[dict]) -> dict:
         "meters_per_unit": params.meters_per_unit,
         "tile_size_units": params.tile_size_meters / params.meters_per_unit,
         "tile_resolution_px": params.img_size,
-        "indexing": "1-based top-left (row_col)",
+        "indexing": (
+            "0-based center (x_z)"
+            if params.tile_indexing == "center"
+            else "1-based top-left (row_col)"
+        ),
+        "output_mode": params.output_mode,
         "tiles": tiles,
     }
 

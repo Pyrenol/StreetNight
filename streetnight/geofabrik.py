@@ -24,7 +24,7 @@ LogFn = Callable[[str], None]
 StatusFn = Callable[[float, str], None]
 
 _INDEX_FILENAME = "index-v1.json"
-_USER_AGENT = f"{APP_NAME}/{__version__} (+desktop-osm-renderer)"
+_USER_AGENT = f"{APP_NAME}/{__version__} (+https://github.com/Pyrenol/StreetNight)"
 
 
 @dataclass(frozen=True)

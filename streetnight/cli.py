@@ -14,8 +14,10 @@ from streetnight.config import (
     MAX_GRID_DIM,
     MAX_IN_MEMORY_PX,
     MIN_GRID_DIM,
+    OUTPUT_MODES,
     SOURCE_MODES,
     StreetNightParams,
+    TILE_INDEXING_MODES,
     VALID_RESOLUTIONS,
 )
 from streetnight.data_loader import load_osm_data
@@ -25,6 +27,7 @@ from streetnight.exporter import (
     load_preset,
     save_preset,
     save_rgba_png,
+    tile_label_coords,
     write_grid_manifest,
 )
 from streetnight.renderer import (
@@ -102,6 +105,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--tile-size", type=int, metavar="METERS", help="Single tile width/height in meters."
     )
     src_grp.add_argument(
+        "--indexing",
+        choices=list(TILE_INDEXING_MODES),
+        help="Tile naming convention: top_left (1_1) or center (-1_0, 0_0, 1_0).",
+    )
+    src_grp.add_argument(
+        "--output-mode",
+        choices=list(OUTPUT_MODES),
+        help="PNG output format: rgba (straight-alpha) or rgb_black (opaque 3-channel RGB).",
+    )
+    src_grp.add_argument(
         "--meters-per-unit",
         type=float,
         help="Engine scale factor written to grid_manifest.json.",
@@ -124,18 +137,52 @@ def build_parser() -> argparse.ArgumentParser:
     )
     src_grp.add_argument("--prefix", type=str, help="Optional output filename prefix.")
 
-    light_grp = parser.add_argument_group("lighting & bloom")
+    light_grp = parser.add_argument_group("lighting, filters & bloom")
     light_grp.add_argument("--road-spacing", type=float, help="Base road light spacing (m).")
     light_grp.add_argument("--spacing-jitter", type=float, help="Spacing irregularity (0..1).")
     light_grp.add_argument("--dark-chance", type=float, help="Unlit/dark ratio (0..1).")
     light_grp.add_argument("--light-radius", type=float, help="Light core radius (m).")
     light_grp.add_argument("--size-var", type=float, help="Light size variation (0..1).")
     light_grp.add_argument("--color-var", type=float, help="Color temperature variation (0..1).")
+    light_grp.add_argument(
+        "--cool-ratio", type=float, help="Warm-to-cool bias (0=warm, 0.5=default, 1=cool)."
+    )
     light_grp.add_argument("--seed", type=int, help="Deterministic random seed.")
+    light_grp.add_argument(
+        "--highways",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Include/exclude motorway & trunk roads.",
+    )
+    light_grp.add_argument(
+        "--arterials",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Include/exclude primary & secondary roads.",
+    )
+    light_grp.add_argument(
+        "--local-roads",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Include/exclude tertiary & residential roads.",
+    )
+    light_grp.add_argument(
+        "--buildings",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Include/exclude building lights.",
+    )
+    light_grp.add_argument(
+        "--building-density", type=float, help="Fraction of lit buildings to keep (0..1)."
+    )
     light_grp.add_argument("--intensity", type=float, help="Master brightness multiplier.")
     light_grp.add_argument("--tight-bloom", type=float, help="Tight halo radius (m).")
+    light_grp.add_argument("--tight-bloom-weight", type=float, help="Tight halo blend weight.")
     light_grp.add_argument("--wide-bloom", type=float, help="Wide haze radius (m).")
-    light_grp.add_argument("--alpha-boost", type=float, help="Glow alpha opacity multiplier.")
+    light_grp.add_argument("--wide-bloom-weight", type=float, help="Wide haze blend weight.")
+    light_grp.add_argument(
+        "--alpha-boost", type=float, help="Glow alpha opacity multiplier (RGBA mode only)."
+    )
 
     return parser
 
@@ -153,6 +200,8 @@ def _resolve_params(args: argparse.Namespace) -> StreetNightParams:
         "grid_cols": args.cols,
         "grid_rows": args.rows,
         "img_size": args.res,
+        "tile_indexing": args.indexing,
+        "output_mode": args.output_mode,
         "file_prefix": args.prefix,
         "road_spacing": args.road_spacing,
         "spacing_jitter": args.spacing_jitter,
@@ -160,10 +209,18 @@ def _resolve_params(args: argparse.Namespace) -> StreetNightParams:
         "light_radius_m": args.light_radius,
         "size_var": args.size_var,
         "color_var": args.color_var,
+        "cool_ratio": args.cool_ratio,
         "seed": args.seed,
+        "include_highways": args.highways,
+        "include_arterials": args.arterials,
+        "include_local_roads": args.local_roads,
+        "include_buildings": args.buildings,
+        "building_density": args.building_density,
         "intensity": args.intensity,
         "tight_bloom_m": args.tight_bloom,
+        "tight_bloom_weight": args.tight_bloom_weight,
         "wide_bloom_m": args.wide_bloom,
+        "wide_bloom_weight": args.wide_bloom_weight,
         "alpha_boost": args.alpha_boost,
     }
     for key, val in overrides.items():
@@ -222,6 +279,8 @@ def run_cli(argv: list[str] | None = None) -> int:
         if not args.output:
             return 0
 
+    opaque_rgb = params.output_mode == "rgb_black"
+
     try:
         t0 = time.time()
 
@@ -242,13 +301,14 @@ def run_cli(argv: list[str] | None = None) -> int:
                 params,
                 log_fn=log,
             )
+            a, b = tile_label_coords(0, 0, 1, 1, params.tile_indexing)
             out_path = (
                 args.output
                 if args.output.lower().endswith(".png")
-                else os.path.join(args.output, format_tile_filename(1, 1, params.file_prefix))
+                else os.path.join(args.output, format_tile_filename(a, b, params.file_prefix))
             )
             os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-            save_rgba_png(out_path, rgba)
+            save_rgba_png(out_path, rgba, opaque_rgb=opaque_rgb)
             log(f"Saved synthetic sample texture to {out_path} in {time.time() - t0:.2f}s.")
             return 0
 
@@ -266,13 +326,14 @@ def run_cli(argv: list[str] | None = None) -> int:
                 params,
                 log_fn=log,
             )
+            a, b = tile_label_coords(0, 0, 1, 1, params.tile_indexing)
             out_path = (
                 args.output
                 if args.output.lower().endswith(".png")
-                else os.path.join(args.output, format_tile_filename(1, 1, params.file_prefix))
+                else os.path.join(args.output, format_tile_filename(a, b, params.file_prefix))
             )
             os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-            save_rgba_png(out_path, rgba)
+            save_rgba_png(out_path, rgba, opaque_rgb=opaque_rgb)
             log(f"Saved {out_path} in {time.time() - t0:.2f}s.")
             return 0
 
@@ -314,7 +375,11 @@ def run_cli(argv: list[str] | None = None) -> int:
                     y0, y1 = r * tile_px, (r + 1) * tile_px
                     x0, x1 = c * tile_px, (c + 1) * tile_px
                     meta = build_tile_meta(r, c, params)
-                    save_rgba_png(os.path.join(out_dir, meta["filename"]), rgba[y0:y1, x0:x1])
+                    save_rgba_png(
+                        os.path.join(out_dir, meta["filename"]),
+                        rgba[y0:y1, x0:x1],
+                        opaque_rgb=opaque_rgb,
+                    )
                     tiles_meta.append(meta)
             write_grid_manifest(out_dir, params, tiles_meta)
 

@@ -13,7 +13,13 @@ import numpy as np
 from shapely.geometry import box
 
 from streetnight.config import COOL_PALETTE, StreetNightParams, WARM_PALETTE
-from streetnight.exporter import build_tile_meta, format_tile_filename, save_rgba_png, write_grid_manifest
+from streetnight.exporter import (
+    build_tile_meta,
+    format_tile_filename,
+    save_rgba_png,
+    tile_label_coords,
+    write_grid_manifest,
+)
 
 StatusFn = Callable[[float, str], None]
 LogFn = Callable[[str], None]
@@ -208,6 +214,14 @@ def _sample_roads(scene: PreparedScene, params: StreetNightParams):
     class_list: list[np.ndarray] = []  # 0=local, 1=arterial, 2=highway
 
     for coords, is_highway, is_arterial, mid_x, mid_y in scene.roads:
+        if is_highway:
+            if not params.include_highways:
+                continue
+        elif is_arterial:
+            if not params.include_arterials:
+                continue
+        elif not params.include_local_roads:
+            continue
         diffs = np.diff(coords, axis=0)
         seg_lens = np.hypot(diffs[:, 0], diffs[:, 1])
         total_len = float(seg_lens.sum())
@@ -268,14 +282,17 @@ def _sample_roads(scene: PreparedScene, params: StreetNightParams):
 
 
 def _sample_buildings(scene: PreparedScene, params: StreetNightParams):
-    if scene.b_area.size == 0:
+    if not params.include_buildings or params.building_density <= 0.0 or scene.b_area.size == 0:
         return None
 
     base_seed = int(params.seed)
     dark_chance = float(params.dark_chance)
+    density = float(params.building_density)
 
     # Completely vectorized across all buildings (no Python loop)
     lit = _hash_coords_to_unit(scene.b_cx, scene.b_cy, base_seed, 20) >= dark_chance
+    if density < 1.0:
+        lit &= _hash_coords_to_unit(scene.b_cx, scene.b_cy, base_seed, 23) < np.float32(density)
     if not np.any(lit):
         return None
 
@@ -404,7 +421,20 @@ def _plot_lights_batch(
     u_pal = _hash_coords_to_unit(xs, ys, base_seed, 31)
     u_bri = _hash_coords_to_unit(xs, ys, base_seed, 32)
 
-    use_cool = is_major ^ (u_swap < np.float32(color_var * 0.35))
+    # 0.0 = pure warm sodium-vapor, 0.5 = default tier mix, 1.0 = pure cool LED
+    base_p_major = 1.0 - color_var * 0.35
+    base_p_minor = color_var * 0.35
+    cool_ratio = float(params.cool_ratio)
+    if cool_ratio <= 0.5:
+        t = np.float32(cool_ratio * 2.0)
+        p_major = np.float32(base_p_major) * t
+        p_minor = np.float32(base_p_minor) * t
+    else:
+        t = np.float32((cool_ratio - 0.5) * 2.0)
+        p_major = np.float32(base_p_major) + np.float32(1.0 - base_p_major) * t
+        p_minor = np.float32(base_p_minor) + np.float32(1.0 - base_p_minor) * t
+    cool_prob = np.where(is_major, p_major, p_minor)
+    use_cool = u_swap < cool_prob
     pal_idx = (u_pal * np.float32(len(WARM_PALETTE))).astype(np.int32)
     np.clip(pal_idx, 0, len(WARM_PALETTE) - 1, out=pal_idx)
 
@@ -477,7 +507,10 @@ def render_from_lights(
 ) -> np.ndarray:
     """Rasterize a pre-sampled LightCloud into an RGBA uint8 texture."""
     if lights.count == 0:
-        return np.zeros((out_h_px, out_w_px, 4), dtype=np.uint8)
+        out = np.zeros((out_h_px, out_w_px, 4), dtype=np.uint8)
+        if params.output_mode == "rgb_black":
+            out[..., 3] = 255
+        return out
 
     t_plot0 = time.perf_counter()
     canvas = np.zeros((out_h_px, out_w_px, 3), dtype=np.float32)
@@ -489,34 +522,51 @@ def render_from_lights(
     _plot_lights_batch(canvas, lights, minx, maxy, scale_x, scale_y, px_per_m, params)
     t_bloom0 = time.perf_counter()
 
-    # Adaptive metric bloom merged in-place
-    tight_sigma_px = max(0.35, params.tight_bloom_m * px_per_m)
-    wide_sigma_px = max(0.8, params.wide_bloom_m * px_per_m)
+    # Adaptive metric bloom computed from unblurred canvas, then merged in-place
+    tight_w = float(params.tight_bloom_weight)
+    wide_w = float(params.wide_bloom_weight)
+    wide_buf = None
+    tight_buf = None
+    if wide_w > 1e-4:
+        wide_sigma_px = max(0.8, params.wide_bloom_m * px_per_m)
+        wide_buf = _blur_adaptive(canvas, wide_sigma_px)
+    if tight_w > 1e-4:
+        tight_sigma_px = max(0.35, params.tight_bloom_m * px_per_m)
+        tight_buf = _blur_adaptive(canvas, tight_sigma_px)
 
-    wide_buf = _blur_adaptive(canvas, wide_sigma_px)
-    tight_buf = _blur_adaptive(canvas, tight_sigma_px)
-    _merge_blur_inplace(canvas, tight_buf, 0.65)
-    del tight_buf
-    _merge_blur_inplace(canvas, wide_buf, 0.28)
-    del wide_buf
+    if tight_buf is not None:
+        _merge_blur_inplace(canvas, tight_buf, tight_w)
+        del tight_buf
+    if wide_buf is not None:
+        _merge_blur_inplace(canvas, wide_buf, wide_w)
+        del wide_buf
     t_pack0 = time.perf_counter()
 
-    # In-place straight-alpha conversion & direct uint8 packing
-    alpha = np.max(canvas, axis=2)
-    alpha *= float(params.alpha_boost)
-    np.clip(alpha, 0.0, 1.0, out=alpha)
+    if params.output_mode == "rgb_black":
+        # Direct premultiplied black-backed RGB (alpha channel kept opaque for preview compatibility)
+        np.clip(canvas, 0.0, 1.0, out=canvas)
+        canvas *= 255.0
+        out_rgba = np.empty((out_h_px, out_w_px, 4), dtype=np.uint8)
+        out_rgba[..., :3] = canvas
+        out_rgba[..., 3] = 255
+    else:
+        # In-place straight-alpha conversion & direct uint8 packing
+        alpha = np.max(canvas, axis=2)
+        alpha *= float(params.alpha_boost)
+        np.clip(alpha, 0.0, 1.0, out=alpha)
 
-    mask = alpha < 1e-4
-    safe_alpha = np.where(mask, 1.0, alpha)
-    canvas /= safe_alpha[..., None]
-    canvas[mask] = 0.0
-    np.clip(canvas, 0.0, 1.0, out=canvas)
+        # Zero RGB for any pixel whose packed 8-bit alpha truncates to 0
+        alpha_u8 = (alpha * np.float32(255.0)).astype(np.uint8)
+        mask = alpha_u8 == 0
+        safe_alpha = np.where(mask, np.float32(1.0), alpha)
+        canvas /= safe_alpha[..., None]
+        canvas[mask] = 0.0
+        np.clip(canvas, 0.0, 1.0, out=canvas)
 
-    canvas *= 255.0
-    alpha *= 255.0
-    out_rgba = np.empty((out_h_px, out_w_px, 4), dtype=np.uint8)
-    out_rgba[..., :3] = canvas
-    out_rgba[..., 3] = alpha
+        canvas *= 255.0
+        out_rgba = np.empty((out_h_px, out_w_px, 4), dtype=np.uint8)
+        out_rgba[..., :3] = canvas
+        out_rgba[..., 3] = alpha_u8
     t_end = time.perf_counter()
 
     if log_fn:
@@ -599,7 +649,8 @@ def stream_grid_tiles(
         status_fn(40, f"Streaming {total_tiles} tiles using {max_workers} worker(s)...")
 
     def _render_one(r: int, c: int):
-        fname = format_tile_filename(r + 1, c + 1, params.file_prefix)
+        first_idx, second_idx = tile_label_coords(r, c, cols, rows, params.tile_indexing)
+        fname = format_tile_filename(first_idx, second_idx, params.file_prefix)
         tx0 = minx + c * tile_m - actual_overlap_m
         tx1 = tx0 + padded_tile_m
         ty1 = maxy - r * tile_m + actual_overlap_m
@@ -609,7 +660,11 @@ def stream_grid_tiles(
             gdf, box(tx0, ty0, tx1, ty1), padded_tile_m, padded_tile_m, padded_tile_px, padded_tile_px, params
         )
         exact_rgba = padded_rgba[overlap_px:overlap_px + tile_px, overlap_px:overlap_px + tile_px]
-        save_rgba_png(os.path.join(stream_dir, fname), exact_rgba)
+        save_rgba_png(
+            os.path.join(stream_dir, fname),
+            exact_rgba,
+            opaque_rgb=(params.output_mode == "rgb_black"),
+        )
 
         thumb = cv2.resize(exact_rgba, (thumb_tile_px, thumb_tile_px), interpolation=cv2.INTER_AREA)
         meta = build_tile_meta(r, c, params)

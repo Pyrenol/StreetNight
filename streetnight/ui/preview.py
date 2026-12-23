@@ -8,6 +8,8 @@ from tkinter import ttk
 import numpy as np
 from PIL import Image, ImageTk
 
+from streetnight.exporter import tile_label_coords
+
 
 class PreviewPanel(ttk.Frame):
     """Interactive zoom/pan RGBA preview tab with pure black background and grid overlay."""
@@ -21,6 +23,7 @@ class PreviewPanel(ttk.Frame):
 
         self.grid_cols = 1
         self.grid_rows = 1
+        self.tile_indexing = "top_left"
 
         self.zoom_level = 1.0
         self.pan_x = 0.0
@@ -71,8 +74,10 @@ class PreviewPanel(ttk.Frame):
         label: str = "",
         reset_view: bool = True,
         max_proxy_px: int = 2048,
+        tile_indexing: str = "top_left",
     ) -> None:
         """Load a new RGBA image and build a downscaled proxy for smooth panning."""
+        self.tile_indexing = tile_indexing
         self.full_pil = pil_image
         self.grid_cols = cols
         self.grid_rows = rows
@@ -211,6 +216,7 @@ class PreviewPanel(ttk.Frame):
                         lx = left_on_canvas + (c + 0.5) * step_x
                         ly = top_on_canvas + (r + 0.5) * step_y
                         if 0 <= lx <= cw and 0 <= ly <= ch:
+                            a, b = tile_label_coords(r, c, cols, rows, self.tile_indexing)
                             self.canvas.create_text(
-                                lx, ly, text=f"{r + 1}_{c + 1}", fill="#00E5FF", font=("Consolas", 9, "bold")
+                                lx, ly, text=f"{a}_{b}", fill="#00E5FF", font=("Consolas", 9, "bold")
                             )

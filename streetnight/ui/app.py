@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import os
+import queue as queue_mod
+import shutil
 import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
 import traceback
-from tkinter import filedialog, messagebox, scrolledtext, ttk
-import multiprocessing
-import queue as queue_mod
 from concurrent.futures import ProcessPoolExecutor
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from PIL import Image, ImageOps, ImageTk
 
@@ -24,18 +25,26 @@ from streetnight.config import (
     MAX_GRID_DIM,
     MAX_IN_MEMORY_PX,
     MIN_GRID_DIM,
+    OUTPUT_MODES,
+    TILE_INDEXING_MODES,
     StreetNightParams,
     VALID_RESOLUTIONS,
     get_app_data_dir,
     get_cache_dir,
 )
-from streetnight.data_loader import CachedScene, clear_osmnx_cache, load_osm_data, load_osm_data_mp
+from streetnight.data_loader import (
+    CachedScene,
+    clear_osmnx_cache,
+    load_osm_data,
+    load_osm_data_mp,
+)
 from streetnight.exporter import (
     build_tile_meta,
     format_tile_filename,
     load_preset,
     save_preset,
     save_rgba_png,
+    tile_label_coords,
     write_grid_manifest,
 )
 from streetnight.geofabrik import (
@@ -72,13 +81,29 @@ def _format_bytes(num_bytes: int) -> str:
 
 
 def _open_folder_in_os(path: str) -> None:
-    os.makedirs(path, exist_ok=True)
+    norm_path = os.path.normpath(os.path.abspath(path))
+    os.makedirs(norm_path, exist_ok=True)
+    devnull_kwargs = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
     if sys.platform == "win32":
-        os.startfile(path)  # type: ignore[attr-defined]
+        try:
+            os.startfile(norm_path, "explore")  # type: ignore[attr-defined]
+        except OSError:
+            subprocess.Popen(["explorer.exe", norm_path], **devnull_kwargs)
     elif sys.platform == "darwin":
-        subprocess.Popen(["open", path])
+        subprocess.Popen(["open", norm_path], **devnull_kwargs)
     else:
-        subprocess.Popen(["xdg-open", path])
+        opener = shutil.which("xdg-open")
+        if opener is None:
+            raise FileNotFoundError(
+                f"xdg-open is not installed. Open this folder manually:\n{norm_path}"
+            )
+        subprocess.Popen([opener, norm_path], **devnull_kwargs)
+
 
 def _assets_dir() -> str:
     base = getattr(sys, "_MEIPASS", None)
@@ -161,19 +186,30 @@ class StreetNightApp:
         self.grid_rows_var = tk.IntVar(value=defaults.grid_rows)
         self.res_var = tk.IntVar(value=defaults.img_size)
         self.prefix_var = tk.StringVar(value=defaults.file_prefix)
+        self.tile_indexing_var = tk.StringVar(value=defaults.tile_indexing)
+        self.output_mode_var = tk.StringVar(value=defaults.output_mode)
 
-        # Shared light & bloom parameters (used by both Generator and Live Sample Tester)
+        # Shared light, filter & bloom parameters
         self.road_spacing_var = tk.DoubleVar(value=defaults.road_spacing)
         self.spacing_jitter_var = tk.DoubleVar(value=defaults.spacing_jitter)
         self.dark_chance_var = tk.DoubleVar(value=defaults.dark_chance)
         self.light_radius_m_var = tk.DoubleVar(value=defaults.light_radius_m)
         self.size_var_slider = tk.DoubleVar(value=defaults.size_var)
         self.color_var_slider = tk.DoubleVar(value=defaults.color_var)
+        self.cool_ratio_var = tk.DoubleVar(value=defaults.cool_ratio)
         self.seed_var = tk.IntVar(value=defaults.seed)
+
+        self.include_highways_var = tk.BooleanVar(value=defaults.include_highways)
+        self.include_arterials_var = tk.BooleanVar(value=defaults.include_arterials)
+        self.include_local_roads_var = tk.BooleanVar(value=defaults.include_local_roads)
+        self.include_buildings_var = tk.BooleanVar(value=defaults.include_buildings)
+        self.building_density_var = tk.DoubleVar(value=defaults.building_density)
 
         self.intensity_var = tk.DoubleVar(value=defaults.intensity)
         self.tight_bloom_m_var = tk.DoubleVar(value=defaults.tight_bloom_m)
+        self.tight_bloom_weight_var = tk.DoubleVar(value=defaults.tight_bloom_weight)
         self.wide_bloom_m_var = tk.DoubleVar(value=defaults.wide_bloom_m)
+        self.wide_bloom_weight_var = tk.DoubleVar(value=defaults.wide_bloom_weight)
         self.alpha_boost_var = tk.DoubleVar(value=defaults.alpha_boost)
 
         self.live_sample_var = tk.BooleanVar(value=True)
@@ -207,6 +243,8 @@ class StreetNightApp:
         file_btn, file_menu = _make_menu_button("File")
         file_menu.add_command(label="Import Settings Preset...", command=self.import_settings)
         file_menu.add_command(label="Export Settings Preset...", command=self.export_settings)
+        file_menu.add_separator()
+        file_menu.add_command(label="Reset Settings to Defaults...", command=self._reset_to_defaults)
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.root.quit)
 
@@ -268,7 +306,7 @@ class StreetNightApp:
         effective, pal = apply_ttk_theme(self.root, mode)
         self._effective_theme = effective
         self._palette = pal
-        
+
         # Update window & taskbar icons (invert for dark mode)
         icon_path = os.path.join(_assets_dir(), "StreetNight_Icon.png")
         if os.path.isfile(icon_path):
@@ -304,7 +342,7 @@ class StreetNightApp:
                 )
             except tk.TclError:
                 pass
-        
+
         if hasattr(self, "menubar_frame"):
             self.menubar_frame.configure(bg=pal["surface"])
             self.menubar_sep.configure(bg=pal["border"])
@@ -320,7 +358,7 @@ class StreetNightApp:
             self.ui_settings["theme_mode"] = mode
             save_ui_settings(self.ui_settings)
             self._log(f"Theme set to '{mode}' (active: {effective}).")
-            
+
     def _resolve_map_style(self, mode: str | None = None) -> str:
         m = (mode or self.map_style_var.get()).strip().lower()
         if m in ("light", "dark", "colored"):
@@ -371,10 +409,14 @@ class StreetNightApp:
         )
 
     def _open_app_data(self) -> None:
+        path = os.path.normpath(os.path.abspath(get_app_data_dir()))
+        self._log(f"Opening app data folder: {path}")
         try:
-            _open_folder_in_os(get_app_data_dir())
+            _open_folder_in_os(path)
         except Exception as e:
-            messagebox.showerror("Error", f"Could not open app data folder:\n{e}")
+            messagebox.showerror(
+                "Error", f"Could not open app data folder:\n{path}\n\n{e}"
+            )
 
     def _show_about(self) -> None:
         pal = self._palette
@@ -417,14 +459,16 @@ class StreetNightApp:
                 f"Version {__version__}\n"
                 "Procedural OSM Night Texture Generator\n\n"
                 "Licensed under the MIT License.\n"
-                "Map data © OpenStreetMap contributors (ODbL).\n\n"
+                "Map data © OpenStreetMap contributors (ODbL)\n"
+                "openstreetmap.org/copyright\n"
+                "Extracts: Geofabrik | Search: Nominatim | Fallback: Overpass API\n\n"
                 f"App data folder:\n{get_app_data_dir(create=False)}"
             ),
             justify=tk.CENTER,
         ).pack(pady=(0, 14))
 
         ttk.Button(frame, text="Close", width=12, command=win.destroy).pack()
-        
+
         win.update_idletasks()
         win_w = win.winfo_reqwidth()
         win_h = win.winfo_reqheight()
@@ -544,11 +588,31 @@ class StreetNightApp:
             loc_group, textvariable=self.res_var, values=list(VALID_RESOLUTIONS), state="readonly"
         ).grid(row=8, column=1, sticky="ew", pady=3)
 
-        self._add_entry(loc_group, "File Prefix (optional):", self.prefix_var, 9)
+        self._add_entry(loc_group, "Filename Prefix (opt):", self.prefix_var, 9)
+
+        ttk.Label(loc_group, text="Tile Naming:").grid(row=10, column=0, sticky="w", pady=3)
+        ttk.Combobox(
+            loc_group,
+            textvariable=self.tile_indexing_var,
+            values=list(TILE_INDEXING_MODES),
+            state="readonly",
+        ).grid(row=10, column=1, sticky="ew", pady=3)
+
+        ttk.Label(loc_group, text="Output Format:").grid(row=11, column=0, sticky="w", pady=3)
+        ttk.Combobox(
+            loc_group,
+            textvariable=self.output_mode_var,
+            values=list(OUTPUT_MODES),
+            state="readonly",
+        ).grid(row=11, column=1, sticky="ew", pady=3)
+
         self.name_preview_lbl = ttk.Label(loc_group, text="Output example: 1_1.png", style="Muted.TLabel")
-        self.name_preview_lbl.grid(row=10, column=0, columnspan=2, sticky="e", pady=(0, 2))
+        self.name_preview_lbl.grid(row=12, column=0, columnspan=2, sticky="e", pady=(0, 2))
 
         self.prefix_var.trace_add("write", lambda *_: self._update_name_preview())
+        self.tile_indexing_var.trace_add(
+            "write", lambda *_: (self._update_name_preview(), self._schedule_map_box_update())
+        )
         for var in (self.lat_var, self.lon_var, self.size_m_var, self.grid_cols_var, self.grid_rows_var):
             var.trace_add("write", lambda *_: self._on_grid_dim_changed())
 
@@ -610,7 +674,26 @@ class StreetNightApp:
         self._add_slider(var_group, "Light Core Radius (m):", self.light_radius_m_var, 0.5, 25.0, 3)
         self._add_slider(var_group, "Light Size Variation:", self.size_var_slider, 0.0, 1.0, 4)
         self._add_slider(var_group, "Color Temp Variation:", self.color_var_slider, 0.0, 1.0, 5)
-        self._add_entry(var_group, "Random Seed:", self.seed_var, 6)
+        self._add_slider(var_group, "Warm ↔ Cool Bias:", self.cool_ratio_var, 0.0, 1.0, 6)
+        self._add_entry(var_group, "Random Seed:", self.seed_var, 7)
+
+        filter_group = ttk.LabelFrame(self.adv_container, text="Road Tiers & Buildings", padding=8)
+        filter_group.pack(fill=tk.X, pady=(0, 6))
+        filter_group.columnconfigure(1, weight=1)
+
+        tier_row = ttk.Frame(filter_group)
+        tier_row.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        ttk.Checkbutton(tier_row, text="Highways", variable=self.include_highways_var).pack(side=tk.LEFT)
+        ttk.Checkbutton(tier_row, text="Arterials", variable=self.include_arterials_var).pack(
+            side=tk.LEFT, padx=(10, 0)
+        )
+        ttk.Checkbutton(tier_row, text="Local", variable=self.include_local_roads_var).pack(
+            side=tk.LEFT, padx=(10, 0)
+        )
+        ttk.Checkbutton(
+            filter_group, text="Include Buildings", variable=self.include_buildings_var
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 2))
+        self._add_slider(filter_group, "Building Density:", self.building_density_var, 0.0, 1.0, 2)
 
         bloom_group = ttk.LabelFrame(self.adv_container, text="Metric Bloom & Alpha Transparency", padding=8)
         bloom_group.pack(fill=tk.X, pady=(0, 4))
@@ -618,8 +701,16 @@ class StreetNightApp:
 
         self._add_slider(bloom_group, "Master Brightness:", self.intensity_var, 0.2, 3.0, 0)
         self._add_slider(bloom_group, "Tight Halo Radius (m):", self.tight_bloom_m_var, 1.0, 60.0, 1)
-        self._add_slider(bloom_group, "Wide Haze Radius (m):", self.wide_bloom_m_var, 5.0, 250.0, 2)
-        self._add_slider(bloom_group, "Glow Alpha Opacity:", self.alpha_boost_var, 0.4, 3.0, 3)
+        self._add_slider(bloom_group, "Tight Halo Weight:", self.tight_bloom_weight_var, 0.0, 2.0, 2)
+        self._add_slider(bloom_group, "Wide Haze Radius (m):", self.wide_bloom_m_var, 5.0, 250.0, 3)
+        self._add_slider(bloom_group, "Wide Haze Weight:", self.wide_bloom_weight_var, 0.0, 1.5, 4)
+        self._add_slider(bloom_group, "Glow Alpha (RGBA):", self.alpha_boost_var, 0.4, 3.0, 5)
+
+        ttk.Button(
+            self.adv_container,
+            text="Reset All Settings to Defaults",
+            command=self._reset_to_defaults,
+        ).pack(fill=tk.X, pady=(2, 4))
 
         for v in (
             self.road_spacing_var,
@@ -628,11 +719,20 @@ class StreetNightApp:
             self.light_radius_m_var,
             self.size_var_slider,
             self.color_var_slider,
+            self.cool_ratio_var,
             self.seed_var,
+            self.include_highways_var,
+            self.include_arterials_var,
+            self.include_local_roads_var,
+            self.include_buildings_var,
+            self.building_density_var,
             self.intensity_var,
             self.tight_bloom_m_var,
+            self.tight_bloom_weight_var,
             self.wide_bloom_m_var,
+            self.wide_bloom_weight_var,
             self.alpha_boost_var,
+            self.output_mode_var,
             self.sample_res_var,
         ):
             v.trace_add("write", lambda *_: self._schedule_live_sample())
@@ -776,10 +876,18 @@ class StreetNightApp:
     def _update_name_preview(self) -> None:
         c, r = self._get_grid_dims()
         prefix = self.prefix_var.get()
-        sample1 = format_tile_filename(1, 1, prefix)
+        idx_mode = self.tile_indexing_var.get()
+        a1, b1 = tile_label_coords(0, 0, c, r, idx_mode)
+        sample1 = format_tile_filename(a1, b1, prefix)
         if c > 1 or r > 1:
-            sample2 = format_tile_filename(1, 2, prefix)
-            self.name_preview_lbl.config(text=f"Output examples: {sample1}, {sample2} ...")
+            al, bl = tile_label_coords(r - 1, c - 1, c, r, idx_mode)
+            last = format_tile_filename(al, bl, prefix)
+            if idx_mode == "center":
+                ac, bc = tile_label_coords(r // 2, c // 2, c, r, idx_mode)
+                mid = format_tile_filename(ac, bc, prefix)
+                self.name_preview_lbl.config(text=f"Output: {sample1} … {mid} … {last}")
+            else:
+                self.name_preview_lbl.config(text=f"Output: {sample1} … {last}")
         else:
             self.name_preview_lbl.config(text=f"Output example: {sample1}")
 
@@ -801,7 +909,9 @@ class StreetNightApp:
             lon = float(self.lon_var.get())
             tile_m = float(self.size_m_var.get())
             cols, rows = self._get_grid_dims()
-            self.map_panel.update_grid_box(lat, lon, tile_m, cols, rows)
+            self.map_panel.update_grid_box(
+                lat, lon, tile_m, cols, rows, self.tile_indexing_var.get()
+            )
         except Exception:
             pass
 
@@ -833,6 +943,11 @@ class StreetNightApp:
         state = tk.NORMAL if is_local else tk.DISABLED
         self.file_entry.config(state=state)
         self.browse_btn.config(state=state)
+
+        if is_local:
+            self.file_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        else:
+            self.file_frame.grid_remove()
 
         if mode == "overpass":
             self.overpass_warn_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
@@ -890,16 +1005,25 @@ class StreetNightApp:
         return StreetNightParams(
             tile_size_meters=2048,
             img_size=res_px,
+            output_mode=self.output_mode_var.get(),
             road_spacing=float(self.road_spacing_var.get()),
             spacing_jitter=float(self.spacing_jitter_var.get()),
             dark_chance=float(self.dark_chance_var.get()),
             light_radius_m=float(self.light_radius_m_var.get()),
             size_var=float(self.size_var_slider.get()),
             color_var=float(self.color_var_slider.get()),
+            cool_ratio=float(self.cool_ratio_var.get()),
             seed=int(self.seed_var.get()),
+            include_highways=bool(self.include_highways_var.get()),
+            include_arterials=bool(self.include_arterials_var.get()),
+            include_local_roads=bool(self.include_local_roads_var.get()),
+            include_buildings=bool(self.include_buildings_var.get()),
+            building_density=float(self.building_density_var.get()),
             intensity=float(self.intensity_var.get()),
             tight_bloom_m=float(self.tight_bloom_m_var.get()),
+            tight_bloom_weight=float(self.tight_bloom_weight_var.get()),
             wide_bloom_m=float(self.wide_bloom_m_var.get()),
+            wide_bloom_weight=float(self.wide_bloom_weight_var.get()),
             alpha_boost=float(self.alpha_boost_var.get()),
         )
 
@@ -931,6 +1055,11 @@ class StreetNightApp:
                 round(sp.spacing_jitter, 3),
                 round(sp.dark_chance, 3),
                 sp.seed,
+                sp.include_highways,
+                sp.include_arterials,
+                sp.include_local_roads,
+                sp.include_buildings,
+                round(sp.building_density, 3),
             )
             if self._sample_lights is None or self._sample_lights_key != lights_key:
                 self._sample_lights = build_light_cloud(self._sample_prepared, sp)
@@ -975,16 +1104,26 @@ class StreetNightApp:
             grid_rows=rows,
             img_size=int(self.res_var.get()),
             file_prefix=self.prefix_var.get(),
+            tile_indexing=self.tile_indexing_var.get(),
+            output_mode=self.output_mode_var.get(),
             road_spacing=float(self.road_spacing_var.get()),
             spacing_jitter=float(self.spacing_jitter_var.get()),
             dark_chance=float(self.dark_chance_var.get()),
             light_radius_m=float(self.light_radius_m_var.get()),
             size_var=float(self.size_var_slider.get()),
             color_var=float(self.color_var_slider.get()),
+            cool_ratio=float(self.cool_ratio_var.get()),
             seed=int(self.seed_var.get()),
+            include_highways=bool(self.include_highways_var.get()),
+            include_arterials=bool(self.include_arterials_var.get()),
+            include_local_roads=bool(self.include_local_roads_var.get()),
+            include_buildings=bool(self.include_buildings_var.get()),
+            building_density=float(self.building_density_var.get()),
             intensity=float(self.intensity_var.get()),
             tight_bloom_m=float(self.tight_bloom_m_var.get()),
+            tight_bloom_weight=float(self.tight_bloom_weight_var.get()),
             wide_bloom_m=float(self.wide_bloom_m_var.get()),
+            wide_bloom_weight=float(self.wide_bloom_weight_var.get()),
             alpha_boost=float(self.alpha_boost_var.get()),
         )
 
@@ -999,20 +1138,41 @@ class StreetNightApp:
         self.grid_rows_var.set(p.grid_rows)
         self.res_var.set(p.img_size)
         self.prefix_var.set(p.file_prefix)
+        self.tile_indexing_var.set(p.tile_indexing)
+        self.output_mode_var.set(p.output_mode)
         self.road_spacing_var.set(p.road_spacing)
         self.spacing_jitter_var.set(p.spacing_jitter)
         self.dark_chance_var.set(p.dark_chance)
         self.light_radius_m_var.set(p.light_radius_m)
         self.size_var_slider.set(p.size_var)
         self.color_var_slider.set(p.color_var)
+        self.cool_ratio_var.set(p.cool_ratio)
         self.seed_var.set(p.seed)
+        self.include_highways_var.set(p.include_highways)
+        self.include_arterials_var.set(p.include_arterials)
+        self.include_local_roads_var.set(p.include_local_roads)
+        self.include_buildings_var.set(p.include_buildings)
+        self.building_density_var.set(p.building_density)
         self.intensity_var.set(p.intensity)
         self.tight_bloom_m_var.set(p.tight_bloom_m)
+        self.tight_bloom_weight_var.set(p.tight_bloom_weight)
         self.wide_bloom_m_var.set(p.wide_bloom_m)
+        self.wide_bloom_weight_var.set(p.wide_bloom_weight)
         self.alpha_boost_var.set(p.alpha_boost)
         self._toggle_source_mode()
         self._on_grid_dim_changed()
         self.map_panel.set_position(p.lat, p.lon)
+
+    def _reset_to_defaults(self) -> None:
+        if not messagebox.askyesno(
+            "Reset to Defaults",
+            "Reset all location, grid, lighting, and bloom settings back to default values?",
+        ):
+            return
+        self._apply_params(StreetNightParams())
+        self._log("All settings reset to defaults.")
+        if self._sidebar_mode == "sample":
+            self.trigger_live_sample(reset_view=False)
 
     def export_settings(self) -> None:
         try:
@@ -1068,7 +1228,8 @@ class StreetNightApp:
 
         stream_dir = None
         if max(params.total_width_px, params.total_height_px) > MAX_IN_MEMORY_PX:
-            sample = format_tile_filename(1, 1, params.file_prefix)
+            sa, sb = tile_label_coords(0, 0, params.grid_cols, params.grid_rows, params.tile_indexing)
+            sample = format_tile_filename(sa, sb, params.file_prefix)
             if not messagebox.askyesno(
                 "Large Grid Streaming Mode",
                 f"A {params.grid_cols}×{params.grid_rows} grid ({params.total_tiles} tiles at "
@@ -1142,7 +1303,7 @@ class StreetNightApp:
         self.scene_cache.gdf = gdf
         self.scene_cache.bbox_utm = bbox_utm
         return gdf, bbox_utm
-    
+
     def _worker(self, params: StreetNightParams, stream_dir: str | None) -> None:
         try:
             t0 = time.time()
@@ -1199,13 +1360,33 @@ class StreetNightApp:
             self._update_status(100, f"Streamed {params.total_tiles} tiles + manifest to folder!")
             label = f"Streamed Mosaic ({params.grid_cols}×{params.grid_rows})"
         else:
-            btn_label = f"Export {params.total_tiles} Grid PNGs" if params.total_tiles > 1 else "Save PNG (RGBA)"
+            mode_tag = "RGB" if params.output_mode == "rgb_black" else "RGBA"
+            btn_label = (
+                f"Export {params.total_tiles} Grid PNGs"
+                if params.total_tiles > 1
+                else f"Save PNG ({mode_tag})"
+            )
             self.save_btn.config(state=tk.NORMAL, text=btn_label)
-            self._update_status(100, "Done! Ready to export.")
-            label = f"Full Render ({params.total_width_px}×{params.total_height_px}px)"
+            self._update_status(
+                100,
+                f"Ready! {params.grid_cols}×{params.grid_rows} "
+                f"({params.total_tiles} tile{'s' if params.total_tiles > 1 else ''}, {mode_tag}).",
+            )
+            label = (
+                f"{params.grid_cols}×{params.grid_rows} Grid "
+                f"({params.total_width_px}×{params.total_height_px}px | {mode_tag})"
+                if params.total_tiles > 1
+                else f"Single Tile ({params.img_size}px | {mode_tag})"
+            )
 
         self.notebook.select(1)
-        self.preview_panel.set_image(preview_pil, params.grid_cols, params.grid_rows, label=label)
+        self.preview_panel.set_image(
+            preview_pil,
+            params.grid_cols,
+            params.grid_rows,
+            label=label,
+            tile_indexing=params.tile_indexing,
+        )
 
     def _on_error(self, err_msg: str) -> None:
         self.is_running = False
@@ -1222,12 +1403,15 @@ class StreetNightApp:
         params = self.generated_params
         rgba_ref = self.generated_rgba
         cols, rows = params.grid_cols, params.grid_rows
+        opaque_rgb = params.output_mode == "rgb_black"
 
         if cols == 1 and rows == 1:
-            default_name = format_tile_filename(1, 1, params.file_prefix)
+            a, b = tile_label_coords(0, 0, 1, 1, params.tile_indexing)
+            default_name = format_tile_filename(a, b, params.file_prefix)
+            ft_label = "PNG Image (Opaque Black RGB)" if opaque_rgb else "PNG Image (Transparent RGBA)"
             path = filedialog.asksaveasfilename(
                 defaultextension=".png",
-                filetypes=[("PNG Image (Transparent)", "*.png")],
+                filetypes=[(ft_label, "*.png")],
                 initialfile=default_name,
             )
             if not path:
@@ -1237,7 +1421,7 @@ class StreetNightApp:
 
             def write_single():
                 try:
-                    save_rgba_png(path, rgba_ref)
+                    save_rgba_png(path, rgba_ref, opaque_rgb=opaque_rgb)
                     self.root.after(
                         0,
                         lambda: (
@@ -1280,7 +1464,11 @@ class StreetNightApp:
                         tile_arr = rgba_ref[y0:y1, x0:x1]
 
                         meta = build_tile_meta(r, c, params)
-                        save_rgba_png(os.path.join(out_dir, meta["filename"]), tile_arr)
+                        save_rgba_png(
+                            os.path.join(out_dir, meta["filename"]),
+                            tile_arr,
+                            opaque_rgb=opaque_rgb,
+                        )
                         tiles_meta.append(meta)
 
                         count += 1
@@ -1299,8 +1487,10 @@ class StreetNightApp:
                 def finish_ui():
                     self.save_btn.config(state=tk.NORMAL)
                     self.gen_btn.config(state=tk.NORMAL)
-                    first_f = format_tile_filename(1, 1, params.file_prefix)
-                    last_f = format_tile_filename(rows, cols, params.file_prefix)
+                    fa, fb = tile_label_coords(0, 0, cols, rows, params.tile_indexing)
+                    la, lb = tile_label_coords(rows - 1, cols - 1, cols, rows, params.tile_indexing)
+                    first_f = format_tile_filename(fa, fb, params.file_prefix)
+                    last_f = format_tile_filename(la, lb, params.file_prefix)
                     self._update_status(100, f"Exported {count} tiles ({first_f} .. {last_f})")
                     messagebox.showinfo(
                         "Grid Export Complete",

@@ -14,6 +14,9 @@ CONFIG_SCHEMA_VERSION = 1
 # Priority order used by the UI and defaults
 SOURCE_MODES: tuple[str, ...] = ("geofabrik", "local", "overpass")
 
+TILE_INDEXING_MODES: tuple[str, ...] = ("top_left", "center")
+OUTPUT_MODES: tuple[str, ...] = ("rgba", "rgb_black")
+
 GEOFABRIK_INDEX_URL = "https://download.geofabrik.de/index-v1.json"
 GEOFABRIK_INDEX_MAX_AGE_DAYS = 7
 GEOFABRIK_LARGE_FILE_WARN_MB = 500
@@ -106,6 +109,20 @@ def normalize_source_mode(mode: str) -> str:
         return m
     return "geofabrik"
 
+def normalize_tile_indexing(mode: str) -> str:
+    """Normalize legacy or unknown tile_indexing values."""
+    m = str(mode).strip().lower()
+    if m in TILE_INDEXING_MODES:
+        return m
+    return "top_left"
+
+def normalize_output_mode(mode: str) -> str:
+    """Normalize unknown output_mode values."""
+    m = str(mode).strip().lower()
+    if m in OUTPUT_MODES:
+        return m
+    return "rgba"
+
 
 @dataclass
 class StreetNightParams:
@@ -124,20 +141,30 @@ class StreetNightParams:
     grid_rows: int = 1
     img_size: int = 2048
     file_prefix: str = ""
+    tile_indexing: str = "top_left"
+    output_mode: str = "rgba"
 
-    # Light density & parametric size
+    # Light density, tiers & parametric size
     road_spacing: float = 55.0
     spacing_jitter: float = 0.75
     dark_chance: float = 0.28
     light_radius_m: float = 4.0
     size_var: float = 0.50
     color_var: float = 0.65
+    cool_ratio: float = 0.50
     seed: int = 42
+    include_highways: bool = True
+    include_arterials: bool = True
+    include_local_roads: bool = True
+    include_buildings: bool = True
+    building_density: float = 1.0
 
     # Bloom & alpha
     intensity: float = 1.0
     tight_bloom_m: float = 14.0
+    tight_bloom_weight: float = 0.65
     wide_bloom_m: float = 75.0
+    wide_bloom_weight: float = 0.28
     alpha_boost: float = 1.30
 
     def __post_init__(self) -> None:
@@ -147,6 +174,12 @@ class StreetNightParams:
         self.tile_size_meters = max(1, int(self.tile_size_meters))
         self.meters_per_unit = max(1e-6, float(self.meters_per_unit))
         self.img_size = int(self.img_size)
+        self.tile_indexing = normalize_tile_indexing(self.tile_indexing)
+        self.output_mode = normalize_output_mode(self.output_mode)
+        self.cool_ratio = max(0.0, min(1.0, float(self.cool_ratio)))
+        self.building_density = max(0.0, min(1.0, float(self.building_density)))
+        self.tight_bloom_weight = max(0.0, float(self.tight_bloom_weight))
+        self.wide_bloom_weight = max(0.0, float(self.wide_bloom_weight))
 
     @property
     def total_tiles(self) -> int:
